@@ -15,6 +15,15 @@ use panic_halt as _;
 
 #[cfg(feature = "atomic-wal")]
 use feramdisk_firmware::storage::AtomicBlockStore;
+#[cfg(feature = "block-cache")]
+use feramdisk_firmware::storage::CachedBlockStore;
+
+/// 12 KiB SRAM block cache: 8 pinned low-LBA sectors (4 KiB: MBR/VBR/FAT1/FAT2/RootDir)
+/// + 16 general LRU + sequential read-ahead prefetch sectors (8 KiB).
+#[cfg(feature = "block-cache")]
+const CACHE_PINNED_SECTORS: usize = 8;
+#[cfg(feature = "block-cache")]
+const CACHE_LRU_SECTORS: usize = 16;
 
 macro_rules! log_info {
     ($($arg:tt)*) => {{
@@ -88,15 +97,15 @@ async fn main(_spawner: embassy_executor::Spawner) {
     );
 
     // 3. Wrap with FS-agnostic tail WAL (if enabled) and replay any pending crash write FIRST.
+    //    Construct directly in place (no block return across `.await`) so the async state
+    //    machine never holds duplicate copies of large storage structs in RAM.
     #[cfg(feature = "atomic-wal")]
-    let mut storage = {
-        let mut wal = AtomicBlockStore::new(array);
-        if let Err(e) = wal.initialize().await {
-            log_info!("AtomicBlockStore init failed: {:?}", e);
-            board.led.fault_loop(FAULT_STORAGE_INIT).await;
-        }
-        wal
-    };
+    let mut storage = AtomicBlockStore::new(array);
+    #[cfg(feature = "atomic-wal")]
+    if let Err(e) = storage.initialize().await {
+        log_info!("AtomicBlockStore init failed: {:?}", e);
+        board.led.fault_loop(FAULT_STORAGE_INIT).await;
+    }
 
     #[cfg(not(feature = "atomic-wal"))]
     let mut storage = array;
@@ -113,32 +122,42 @@ async fn main(_spawner: embassy_executor::Spawner) {
         );
     }
 
-    // 5. Run composite USB MSC + DFU Runtime stack (slow LED blink warning in rescue mode).
+    // 5. Wrap with 12 KiB two-zone write-through SRAM cache & warm LBA 0..8 in one SPI burst.
+    #[cfg(feature = "block-cache")]
+    let mut storage = CachedBlockStore::<_, CACHE_PINNED_SECTORS, CACHE_LRU_SECTORS>::new(storage);
+    #[cfg(feature = "block-cache")]
+    if let Err(e) = storage.warm_pinned().await {
+        log_info!("Cache warm_pinned failed (continuing cold): {:?}", e);
+    }
+
+    // 6. Run composite USB MSC + DFU Runtime stack (slow LED blink warning in rescue mode).
     let info = MscDeviceInfo::default_with_serial(board::usb_serial());
     let mut buffers = MscBuffers::new();
     let degraded = matches!(array_status, ArrayStatus::DegradedReadOnly { .. });
 
-    let exit_reason = if degraded {
-        let mut led = board.led;
-        let blink = async {
+    let mut led = board.led;
+    let led_task = async {
+        if degraded {
             loop {
                 led.toggle();
                 Timer::after_millis(500).await;
             }
-        };
-        let reason = match select(run_msc(board.usb, storage, info, &mut buffers, 50), blink).await
-        {
-            Either::First(reason) => reason,
-            Either::Second(_) => unreachable!(),
-        };
-        led.set_off();
-        reason
-    } else {
-        board.led.set_on();
-        let reason = run_msc(board.usb, storage, info, &mut buffers, 50).await;
-        board.led.set_off();
-        reason
+        } else {
+            led.set_on();
+            core::future::pending::<()>().await;
+        }
     };
+
+    let exit_reason = match select(
+        run_msc(board.usb, &mut storage, info, &mut buffers, 50),
+        led_task,
+    )
+    .await
+    {
+        Either::First(reason) => reason,
+        Either::Second(_) => unreachable!(),
+    };
+    led.set_off();
 
     if exit_reason == UsbExitReason::DfuRequested {
         log_info!("DFU detach requested; rebooting into STM32G431 ROM USB DFU...");

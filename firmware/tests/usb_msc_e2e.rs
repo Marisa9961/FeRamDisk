@@ -89,13 +89,13 @@ fn e2e_enumeration_scsi_read_write_and_clean_eject_disables_usb() {
     let _guard = test_lock();
 
     let env = MockSpiEnv::new(vec![MockChipModel::mb85rs256b(0x00); 4]);
-    let storage = build_fresh_storage(&env);
+    let mut storage = build_fresh_storage(&env);
     let (driver, host) = MockUsbDriver::new();
 
     run_async(async {
         let mut buffers = MscBuffers::new();
         let info = MscDeviceInfo::default_with_serial(TEST_SERIAL);
-        let device_fut = run_msc(driver, storage, info, &mut buffers, 5);
+        let device_fut = run_msc(driver, &mut storage, info, &mut buffers, 5);
 
         let host_fut = async {
             setup_enumerate(&host);
@@ -254,7 +254,7 @@ fn e2e_degraded_read_only_rescue_reports_wp_and_blocks_writes() {
     run_async(async {
         let mut buffers = MscBuffers::new();
         let info = MscDeviceInfo::default_with_serial(TEST_SERIAL);
-        let device_fut = run_msc(driver, store, info, &mut buffers, 5);
+        let device_fut = run_msc(driver, &mut store, info, &mut buffers, 5);
 
         let host_fut = async {
             setup_enumerate(&host);
@@ -309,13 +309,13 @@ fn e2e_dfu_runtime_descriptors_msos20_and_clean_detach() {
     let _guard = test_lock();
 
     let env = MockSpiEnv::new(vec![MockChipModel::mb85rs256b(0x00); 4]);
-    let storage = build_fresh_storage(&env);
+    let mut storage = build_fresh_storage(&env);
     let (driver, host) = MockUsbDriver::new();
 
     run_async(async {
         let mut buffers = MscBuffers::new();
         let info = MscDeviceInfo::default_with_serial(TEST_SERIAL);
-        let device_fut = run_msc(driver, storage, info, &mut buffers, 5);
+        let device_fut = run_msc(driver, &mut storage, info, &mut buffers, 5);
 
         let host_fut = async {
             host.push_event(Event::PowerDetected);

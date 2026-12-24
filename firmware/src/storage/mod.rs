@@ -2,6 +2,7 @@
 
 pub mod array;
 pub mod atomic;
+pub mod cache;
 pub mod fat12;
 
 pub use array::{
@@ -9,6 +10,7 @@ pub use array::{
     VOLUME_NAME_LEN,
 };
 pub use atomic::AtomicBlockStore;
+pub use cache::{CacheStats, CachedBlockStore, DEFAULT_PREFETCH_SECTORS};
 pub use fat12::format_fat12;
 
 /// Standard logical sector size (bytes).

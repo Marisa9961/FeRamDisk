@@ -24,11 +24,11 @@ jobs:
 
       - name: Run host unit and E2E tests
         working-directory: firmware
-        run: cargo test --no-default-features --features atomic-wal --target x86_64-unknown-linux-gnu
+        run: cargo test --no-default-features --features atomic-wal,block-cache --target x86_64-unknown-linux-gnu
 
       - name: Run host Clippy
         working-directory: firmware
-        run: cargo clippy --no-default-features --features atomic-wal --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
+        run: cargo clippy --no-default-features --features atomic-wal,block-cache --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
 
       - name: Run ARM Clippy (STM32G431CB)
         working-directory: firmware

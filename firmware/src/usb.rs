@@ -18,9 +18,9 @@ use embassy_usb::{Builder, Config as UsbConfig, UsbVersion};
 
 use crate::storage::{BlockDevice, StorageError, BLOCK_SIZE};
 
-/// Double-buffered MSC transfer scratch space: 4 blocks (2 KiB) lets `MscClass`
-/// overlap 2-block USB transfers with 2-block FeRAM DMA reads/writes.
-pub const MSC_BUFFER_BYTES: usize = 4 * BLOCK_SIZE;
+/// Double-buffered MSC transfer scratch space: 8 blocks (4 KiB) lets `MscClass`
+/// overlap 4-block (2 KiB) USB transfers with 4-block FeRAM/cache DMA reads and writes.
+pub const MSC_BUFFER_BYTES: usize = 8 * BLOCK_SIZE;
 
 /// Vendor request code used by Windows to fetch the Microsoft OS 2.0 descriptor set.
 pub const MSOS_VENDOR_CODE: u8 = 0x20;
@@ -69,10 +69,11 @@ impl<'a> MscDeviceInfo<'a> {
     }
 }
 
-/// Adapts our crate's [`BlockDevice`] to `embassy-usb`'s [`AsyncBlockDevice`].
-pub struct StorageAdapter<B>(pub B);
+/// Adapts a mutable reference to [`BlockDevice`] to `embassy-usb`'s [`AsyncBlockDevice`]
+/// without moving large storage/cache structs into the async USB task state machine.
+pub struct StorageAdapter<'a, B: ?Sized>(pub &'a mut B);
 
-impl<B: BlockDevice> AsyncBlockDevice for StorageAdapter<B> {
+impl<B: BlockDevice + ?Sized> AsyncBlockDevice for StorageAdapter<'_, B> {
     type Error = StorageError;
 
     fn block_size(&self) -> u32 {
@@ -149,14 +150,14 @@ impl<'d> Default for MscBuffers<'d> {
 /// status handshake on the wire, flushes storage, and cleanly disables the USB peripheral.
 pub async fn run_msc<'d, D, B>(
     driver: D,
-    storage: B,
+    storage: &mut B,
     info: MscDeviceInfo<'d>,
     buffers: &'d mut MscBuffers<'d>,
     detach_drain_ms: u64,
 ) -> UsbExitReason
 where
     D: Driver<'d>,
-    B: BlockDevice,
+    B: BlockDevice + ?Sized,
 {
     DFU_SIGNAL.reset();
 

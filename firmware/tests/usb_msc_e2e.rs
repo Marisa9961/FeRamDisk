@@ -4,7 +4,6 @@ mod common;
 
 use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Timer};
-use embassy_usb::class::msc::device::StopReason;
 use embassy_usb::driver::{Event, Speed};
 
 use common::{
@@ -17,7 +16,9 @@ use feramdisk_firmware::storage::{
     format_fat12, AtomicBlockStore, BlockDevice, ChipArray, ChipLabel, BLOCK_SIZE,
     LABEL_FLAG_ATOMIC_WAL,
 };
-use feramdisk_firmware::usb::{run_msc, MscBuffers, MscDeviceInfo};
+use feramdisk_firmware::usb::{
+    run_msc, MscBuffers, MscDeviceInfo, UsbExitReason, MSOS_VENDOR_CODE,
+};
 
 const TEST_SERIAL: &str = "0123456789ABCDEF01234567"; // 24 uppercase hex chars (BOT §4.1.1)
 
@@ -204,9 +205,9 @@ fn e2e_enumeration_scsi_read_write_and_clean_eject_disables_usb() {
 
         match select(device_fut, host_fut).await {
             Either::First(reason) => {
-                assert_eq!(reason, StopReason::Ejected);
+                assert_eq!(reason, UsbExitReason::Ejected);
             }
-            Either::Second(()) => panic!("device_fut should have exited with StopReason::Ejected"),
+            Either::Second(()) => panic!("device_fut should have exited with UsbExitReason::Ejected"),
         }
     });
 
@@ -299,6 +300,117 @@ fn e2e_degraded_read_only_rescue_reports_wp_and_blocks_writes() {
         };
 
         let res = select(device_fut, host_fut).await;
-        assert!(matches!(res, Either::First(StopReason::Ejected)));
+        assert!(matches!(res, Either::First(UsbExitReason::Ejected)));
     });
+}
+
+#[test]
+fn e2e_dfu_runtime_descriptors_msos20_and_clean_detach() {
+    let _guard = test_lock();
+
+    let env = MockSpiEnv::new(vec![MockChipModel::mb85rs256b(0x00); 4]);
+    let storage = build_fresh_storage(&env);
+    let (driver, host) = MockUsbDriver::new();
+
+    run_async(async {
+        let mut buffers = MscBuffers::new();
+        let info = MscDeviceInfo::default_with_serial(TEST_SERIAL);
+        let device_fut = run_msc(driver, storage, info, &mut buffers, 5);
+
+        let host_fut = async {
+            host.push_event(Event::PowerDetected);
+            host.push_event(Event::Reset(Speed::Full));
+            // SET_ADDRESS(5)
+            host.push_setup([0x00, 0x05, 5, 0, 0, 0, 0, 0]);
+            // GET_DESCRIPTOR(Configuration, wLength=128)
+            host.push_setup([0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 128, 0]);
+            // GET_DESCRIPTOR(BOS, wLength=64)
+            host.push_setup([0x80, 0x06, 0x00, 0x0F, 0x00, 0x00, 64, 0]);
+            // MSOS 2.0 Descriptor Set Vendor Request (bRequest=MSOS_VENDOR_CODE, wIndex=0x0007)
+            host.push_setup([0xC0, MSOS_VENDOR_CODE, 0x00, 0x00, 0x07, 0x00, 0xFF, 0x00]);
+            // SET_CONFIGURATION(1)
+            host.push_setup([0x00, 0x09, 1, 0, 0, 0, 0, 0]);
+            // DFU_GETSTATUS on Interface 1
+            host.push_setup([0xA1, 0x03, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00]);
+            yield_ticks(5).await;
+
+            assert_eq!(host.pop_control_reply(), Some(ControlReply::Accepted)); // SET_ADDRESS
+
+            // Check Configuration Descriptor contains 2 interfaces: MSC (0) + DFU Runtime (1)
+            let cfg = match host.pop_control_reply() {
+                Some(ControlReply::DataIn(data, _)) => data,
+                other => panic!("unexpected config descriptor reply: {:?}", other),
+            };
+            assert_eq!(cfg[4], 2, "composite config must declare 2 interfaces (MSC + DFU)");
+            assert!(
+                cfg.windows(3).any(|w| w == [0x08, 0x06, 0x50]),
+                "config descriptor missing MSC interface"
+            );
+            assert!(
+                cfg.windows(3).any(|w| w == [0xFE, 0x01, 0x01]),
+                "config descriptor missing DFU 1.1 Runtime interface"
+            );
+            assert!(
+                cfg.windows(3).any(|w| w == [0x09, 0x21, 0x09]),
+                "config descriptor missing DFU functional descriptor (CAN_DOWNLOAD | WILL_DETACH)"
+            );
+
+            // Check BOS Descriptor exists (bDescriptorType = 0x0F)
+            let bos = match host.pop_control_reply() {
+                Some(ControlReply::DataIn(data, _)) => data,
+                other => panic!("unexpected BOS reply: {:?}", other),
+            };
+            assert_eq!(bos[1], 0x0F);
+
+            // Check MSOS 2.0 descriptor binds WINUSB specifically to Interface 1 (DFU), not MSC!
+            let msos = match host.pop_control_reply() {
+                Some(ControlReply::DataIn(data, _)) => data,
+                other => panic!("unexpected MSOS 2.0 reply: {:?}", other),
+            };
+            assert!(
+                msos.windows(6).any(|w| w == b"WINUSB"),
+                "MSOS 2.0 descriptor must bind WINUSB"
+            );
+            // Function Subset Header: wLength=8, wDescriptorType=0x0002, bFirstInterface=1
+            assert!(
+                msos.windows(5).any(|w| w == [0x08, 0x00, 0x02, 0x00, 0x01]),
+                "MSOS 2.0 WINUSB must target Interface 1 (DFU), not Interface 0 (MSC)"
+            );
+
+            assert_eq!(host.pop_control_reply(), Some(ControlReply::Accepted)); // SET_CONFIGURATION
+
+            // DFU_GETSTATUS must report Status::Ok (0) and State::AppIdle (0)
+            match host.pop_control_reply() {
+                Some(ControlReply::DataIn(status, _)) => {
+                    assert_eq!(status.len(), 6);
+                    assert_eq!(status[0], 0x00); // Status::Ok
+                    assert_eq!(status[4], 0x00); // State::AppIdle
+                }
+                other => panic!("unexpected DFU_GETSTATUS reply: {:?}", other),
+            }
+
+            // Send DFU_DETACH on Interface 1 -> must ACK cleanly and exit run_msc with DfuRequested!
+            host.push_setup([0x21, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]);
+            yield_ticks(20).await;
+        };
+
+        match select(device_fut, host_fut).await {
+            Either::First(reason) => {
+                assert_eq!(reason, UsbExitReason::DfuRequested);
+            }
+            Either::Second(()) => {
+                panic!("device_fut should have exited with UsbExitReason::DfuRequested")
+            }
+        }
+    });
+
+    assert_eq!(
+        host.pop_control_reply(),
+        Some(ControlReply::Accepted),
+        "DFU_DETACH must complete with USB Status Stage ACK"
+    );
+    assert!(
+        host.is_bus_disabled(),
+        "USB bus must detach cleanly before rebooting into ROM DFU"
+    );
 }

@@ -11,9 +11,9 @@ FeRamDisk 是一款基于 **STM32G431CB** 主控与 4 片 **MB85RS256**（单片
 
 ## 核心架构特性（v0.2 重构版）
 
-1. **官方 `embassy-usb 0.7` MSC 协议栈**：
-   - 使用官方 `embassy_usb::class::msc::device::MscClass` 与 `UsbDevice`，彻底淘汰手写 USB Chapter 9 / BOT / SCSI 逻辑。
-   - 内置 **2 KiB 双缓冲流水线**（USB 传输与 SPI DMA 并行重叠）、规范 `INQUIRY` VPD（`0x00`/`0x80`/`0x83`）、96-bit 硬件 UID 派生的 **24 位合法十六进制序列号**、以及正确的 `START STOP UNIT` 弹出后自动拉低 `DPPU` 断开总线（彻底解决 Windows 安全移除卡死）。
+1. **官方 `embassy-usb 0.7` 复合 USB 协议栈（MSC + DFU 1.1 Runtime）**：
+   - Interface 0：官方 `embassy_usb::class::msc::device::MscClass`，内置 **2 KiB 双缓冲流水线**（USB 传输与 SPI DMA 并行重叠）、规范 `INQUIRY` VPD（`0x00`/`0x80`/`0x83`）、96-bit 硬件 UID 派生的 **24 位合法十六进制序列号**、以及正确的 `START STOP UNIT` 弹出后自动拉低 `DPPU` 断开总线（彻底解决 Windows 安全移除卡死）。
+   - Interface 1：官方 `embassy_usb::class::dfu::device::app_mode`（DFU 1.1 Runtime）+ 函数级 **MSOS 2.0 WinUSB** 免驱描述符。收到 `DFU_DETACH` 后自动刷盘、安全断开 USB，经 `SCB::sys_reset()` 与 `#[cortex_m_rt::pre_init]` 在纯净复位态跳转至 STM32G431 原厂 ROM USB DFU（`0x1FFF_0000`，`0483:DF11`，支持无晶振 HSI48），**免拆壳、零变砖风险、全程不触碰外部 FeRAM**。
 2. **长期冷存储自组装阵列（`ChipArray`）**：
    - 采用 **Linear 零偏移布局**（逻辑 LBA 0 直接对应 Chip 0 的物理地址 `0x0000`），每片仅在**尾部最后 512 字节**保存 A/B 双副本自描述 `ChipLabel`（含 128-bit `volume_uuid`、16 字节人类可读 ASCII 卷备注名、`chip_index`/`total_chips`、单调 `generation`、预留 `timestamp_unix` 与 CRC32）。
    - **任意拆焊乱序自愈**：4 片芯片按任意 $4!=24$ 种顺序焊到新板子上，上电自动重排恢复。
@@ -48,13 +48,33 @@ cargo test --no-default-features --features atomic-wal --target x86_64-pc-window
 cargo run --release
 ```
 
+## USB 免拆壳固件升级（DFU）
+
+固件默认暴露 USB 复合设备（Interface 0: MSC U 盘 + Interface 1: DFU 1.1 Runtime，Windows 通过 MSOS 2.0 自动绑定 WinUSB）：
+
+```bash
+# 1. 编译固件并生成纯二进制 .bin（需安装 cargo-binutils 或 arm-none-eabi-objcopy）
+cd firmware
+cargo build --release
+rust-objcopy -O binary target/thumbv7em-none-eabihf/release/feramdisk-firmware feramdisk.bin
+
+# 2. 发送 DFU_DETACH 触发设备自动刷盘并重启进入 STM32G431 原厂 ROM DFU (0483:DF11)
+dfu-util -d 1209:0001 -e
+
+# 3. 通过原厂 ROM USB DFU 刷写新固件并自动重启（也可使用 STM32CubeProgrammer GUI）
+dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D feramdisk.bin
+```
+
+> **安全说明**：整个 DFU 升级仅擦写 STM32G431 内部 Flash，绝不触碰外部 4 片 FeRAM；即使刷机中途断电，短接 PCB 上的 `JP2 (BOOT0)` 并触发 `JP1 (RESET)` 即可随时重新进入原厂 ROM DFU 救活。
+
 ## 项目构成
 
 - `hardware/`：KiCad 原理图、PCB 与制造文件。
 - `firmware/src/`：
   - `main.rs`：启动自检、挂载、WAL 恢复、空盘建卷、LED 指示与 USB MSC 入口。
   - `board.rs`：STM32G431 时钟（170 MHz + HSI48）、SPI1 DMA（10.625 MHz）、4 路 CS、`PB12` LED 与 96-bit UID。
-  - `usb.rs` & `usb_compat.rs`：`embassy-usb 0.7` MSC 封装及 `embassy-stm32 0.6` 驱动桥接（含上游 STALL 清除修复与真机 `DPPU` 断开）。
+  - `usb.rs` & `usb_compat.rs`：`embassy-usb 0.7` 复合设备（MSC + DFU 1.1 Runtime + MSOS 2.0 WinUSB）及 `embassy-stm32 0.6` 驱动桥接（含上游 STALL 清除修复与真机 `DPPU` 断开）。
+  - `dfu_boot.rs`：基于 `.uninit` 魔数 + `SCB::sys_reset()` + `#[cortex_m_rt::pre_init]` 的纯净态原厂 ROM DFU（`0x1FFF_0000`）跳转模块。
   - `driver/feram.rs`：`embedded-hal-async` 多片 FeRAM 驱动与取消安全 `CsGuard`。
   - `storage/`：`BlockDevice` 契约、`array.rs`（自组装尾部标签阵列）、`atomic.rs`（FS 无关单字节 WAL）、`fat12.rs`（仅空盘建卷）。
 - `firmware/tests/`：覆盖驱动、阵列容灾、原子 WAL 与 `embassy-usb` 全链路的主机端测试套件。

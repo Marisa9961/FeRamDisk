@@ -1,56 +1,60 @@
 # FeRamDisk: 基于 STM32G431 的铁电存储 U 盘
 
-![Rust](https://img.shields.io/badge/Lang-Rust-orange.svg) 
-![STM32](https://img.shields.io/badge/MCU-STM32G431-blue.svg) 
-![Embassy](https://img.shields.io/badge/Framework-Embassy-brightgreen.svg) 
+![Rust](https://img.shields.io/badge/Lang-Rust-orange.svg)
+![STM32](https://img.shields.io/badge/MCU-STM32G431-blue.svg)
+![Embassy](https://img.shields.io/badge/Framework-Embassy-brightgreen.svg)
 ![KiCad](https://img.shields.io/badge/Hardware-KiCad-yellow.svg)
 
 ## 项目概述
-FeRamDisk 是一款基于 **STM32G431** 主控与 **MB85RS256** 存储介质的专用闪存盘。
 
-不同于传统的 NAND Flash 存储方案，本项目利用铁电随机存取存储器（FeRAM）的物理特性，实现了极高的读写耐久性与近乎瞬时的随机访问能力。
+FeRamDisk 是一款基于 **STM32G431CB** 主控与 4 片 **MB85RS256**（单片 32 KiB，总物理容量 128 KiB）铁电随机存取存储器（FeRAM）的高可靠冷存储 U 盘。
 
-硬件设计中使用了四片并列的 **MB85RS256** ，单片容量为 32 kB（即 256 Kbit），总计达到的存储空间为 128 kB。
+## 核心架构特性（v0.2 重构版）
 
-![FeRamDisk_PCB](./docs/FeRamDisk_PCB.jpg)
-
-## 功能介绍
-
-1. **硬件设计开源**：提供完整的 Kicad 工程、原理图及制造文件，可直接打板生产。
-2. **USB 大容量存储设备固件设计**：基于 Rust embassy 异步框架，从零实现 SCSI 指令集与 BOT 协议，支持全平台免驱识别。
-3. **影子存储区防止文件系统崩溃**：利用日志机制抽象存储操作，保障意外断电及插拔时的数据一致性。
+1. **官方 `embassy-usb 0.7` MSC 协议栈**：
+   - 使用官方 `embassy_usb::class::msc::device::MscClass` 与 `UsbDevice`，彻底淘汰手写 USB Chapter 9 / BOT / SCSI 逻辑。
+   - 内置 **2 KiB 双缓冲流水线**（USB 传输与 SPI DMA 并行重叠）、规范 `INQUIRY` VPD（`0x00`/`0x80`/`0x83`）、96-bit 硬件 UID 派生的 **24 位合法十六进制序列号**、以及正确的 `START STOP UNIT` 弹出后自动拉低 `DPPU` 断开总线（彻底解决 Windows 安全移除卡死）。
+2. **长期冷存储自组装阵列（`ChipArray`）**：
+   - 采用 **Linear 零偏移布局**（逻辑 LBA 0 直接对应 Chip 0 的物理地址 `0x0000`），每片仅在**尾部最后 512 字节**保存 A/B 双副本自描述 `ChipLabel`（含 128-bit `volume_uuid`、16 字节人类可读 ASCII 卷备注名、`chip_index`/`total_chips`、单调 `generation`、预留 `timestamp_unix` 与 CRC32）。
+   - **任意拆焊乱序自愈**：4 片芯片按任意 $4!=24$ 种顺序焊到新板子上，上电自动重排恢复。
+   - **异常只读救援**：仅 1 片标签全毁时自动排除推导序号并强制以**只读（Write Protected）**挂载；混入异盘芯片或未贴标签的非空介质**绝不静默格式化**。
+3. **文件系统无关的单字节原子 WAL（`AtomicBlockStore`）**：
+   - 预留逻辑阵列末尾 2 扇区，采用独立偏移 16 的单字节提交标志，单次扇区写仅需 5 次 SPI 事务，保护含 MBR/VBR/FAT/子目录在内的全部逻辑扇区，可用容量 **125 KiB（250 扇区）**。
+   - 首次建卷仅在**100% 全空裸片**上初始化 FAT12，绝不覆写用户自定义分区。
+4. **纯异步硬件无关驱动（`FeRamBank`）**：
+   - 基于 `embedded-hal-async::spi::SpiBus` + RAII `CsGuard`（异步取消安全防总线冲突），启动时执行 4 字节 `RDID` + 非破坏性 `WREN/RDSR/WRDI` 探活（兼容 `MB85RS256A`/`MB85RS256B`），并配合 `PB12` LED 故障闪码指示。
 
 ## 快速上手
-
-项目固件采用 Rust 编写。构建前请确保已安装 Rust 工具链。
 
 ```bash
 cd firmware
 
-# 编译固件（默认已启用 hardware feature）
+# 1. 编译默认 Release 固件（hardware + atomic-wal）
 cargo build --release
 
-# 在主机上运行脱离硬件的单元测试（需关闭默认的硬件功能并指定主机平台）
-# 另外需要根据自己的开发环境选择正确的目标平台
-cargo test --no-default-features --target x86_64-pc-windows-msvc
+# 2. 编译只读封存/救援固件（禁止一切主机写入）
+cargo build --release --features read-only
 
-# 如果已配置 probe-rs 等烧录工具，可直接一键编译并烧录
+# 3. 编译带 RTT 调试日志的固件
+cargo build --release --features rtt-log
+
+# 4. 关闭日志层直通模式（暴露 126 KiB）
+cargo build --release --no-default-features --features hardware
+
+# 5. 在主机运行全栈测试（含 FeRAM 驱动、24 种芯片排列自组装、WAL 断电恢复、USB MSC 端到端）
+cargo test --no-default-features --features atomic-wal --target x86_64-pc-windows-msvc
+
+# 6. 通过 probe-rs 烧录运行
 cargo run --release
 ```
 
 ## 项目构成
 
-- `hardware/`: 硬件设计目录（包含 Kicad 源工程、BOM 表及 Gerber 生产文件）。
-- `firmware/`: 核心固件目录（Rust 编写）。
-  - `src/usb/`: USB 核心协议栈（MSC / BOT / SCSI）的具体实现。
-  - `src/storage/`: 存储后端适配与事务日志系统（Journaling），确保块设备的高可靠读写。
-  - `src/drivers/`: SPI 通信底漆及 MB85RS256 铁电存储芯片的驱动层。
-  - `tests/`: 包含脱离硬件直接在 PC 端运行的协议栈软仿真测试环境。
-- `docs/`: 相关的项目说明与文档资源。
-
-## 贡献要点
-
-欢迎任何形式的讨论与代码贡献（Pull Request / Issue）：
-1. **固件开发**：PR 提交前，请确保能够通过 `tests/` 目录下的所有软仿真单元测试 (`cargo test`)。
-2. **硬件优化**：如有 PCB 布局或元器件替代方案，请提供原因及 Kicad 源文件的修改。
-3. **想法拓展**：欢迎探讨铁电特性（极快且无磨损限制）在微型数据记录器（Data Logger）等前沿领域的新用法。
+- `hardware/`：KiCad 原理图、PCB 与制造文件。
+- `firmware/src/`：
+  - `main.rs`：启动自检、挂载、WAL 恢复、空盘建卷、LED 指示与 USB MSC 入口。
+  - `board.rs`：STM32G431 时钟（170 MHz + HSI48）、SPI1 DMA（10.625 MHz）、4 路 CS、`PB12` LED 与 96-bit UID。
+  - `usb.rs` & `usb_compat.rs`：`embassy-usb 0.7` MSC 封装及 `embassy-stm32 0.6` 驱动桥接（含上游 STALL 清除修复与真机 `DPPU` 断开）。
+  - `driver/feram.rs`：`embedded-hal-async` 多片 FeRAM 驱动与取消安全 `CsGuard`。
+  - `storage/`：`BlockDevice` 契约、`array.rs`（自组装尾部标签阵列）、`atomic.rs`（FS 无关单字节 WAL）、`fat12.rs`（仅空盘建卷）。
+- `firmware/tests/`：覆盖驱动、阵列容灾、原子 WAL 与 `embassy-usb` 全链路的主机端测试套件。

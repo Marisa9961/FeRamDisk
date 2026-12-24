@@ -1,12 +1,10 @@
-#![cfg_attr(feature = "hardware", no_std)]
+#![no_std]
 
-#[cfg(feature = "hardware")]
-pub mod app;
-#[cfg(feature = "hardware")]
-pub mod drivers;
-#[cfg(feature = "hardware")]
-pub mod init;
-
-pub mod backend;
+pub mod driver;
 pub mod storage;
 pub mod usb;
+
+#[cfg(feature = "hardware")]
+pub mod board;
+#[cfg(feature = "hardware")]
+pub mod usb_compat;

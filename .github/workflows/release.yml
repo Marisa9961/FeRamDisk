@@ -1,16 +1,16 @@
-name: Release
+name: CI and Release
 
 on:
   push:
+    branches: [main, master]
     tags:
       - '*'
+  pull_request:
 
 jobs:
-  test-and-release:
-    name: Test and Release
+  verify:
+    name: Test, Lint, and Cross-Compile STM32G431 Firmware
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
 
     steps:
       - name: Checkout code
@@ -19,16 +19,43 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          target: x86_64-unknown-linux-gnu
+          components: clippy
+          targets: x86_64-unknown-linux-gnu,thumbv7em-none-eabihf
 
-      - name: Run tests
+      - name: Run host unit and E2E tests
         working-directory: firmware
-        run: cargo test --no-default-features --target x86_64-unknown-linux-gnu
+        run: cargo test --no-default-features --features atomic-wal --target x86_64-unknown-linux-gnu
+
+      - name: Run host Clippy
+        working-directory: firmware
+        run: cargo clippy --no-default-features --features atomic-wal --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
+
+      - name: Run ARM Clippy (STM32G431CB)
+        working-directory: firmware
+        run: cargo clippy --target thumbv7em-none-eabihf -- -D warnings
+
+      - name: Build STM32G431CB release firmware (default + read-only + rtt-log)
+        working-directory: firmware
+        run: |
+          cargo build --release --target thumbv7em-none-eabihf
+          cargo build --release --features read-only --target thumbv7em-none-eabihf
+          cargo build --release --features rtt-log --target thumbv7em-none-eabihf
+          cargo build --release --no-default-features --features hardware --target thumbv7em-none-eabihf
+
+  release:
+    name: Create Draft Release
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           draft: true
           generate_release_notes: true
-          # GitHub release action automatically includes source code as .zip and .tar.gz
-          # Since you only need source code, no `files` parameter is needed here.

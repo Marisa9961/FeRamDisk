@@ -1,0 +1,10 @@
+# FreeCAD backup files
+*.FCBak
+*.FCStd1
+*.FCStd.lock
+
+# FreeCAD temporary files
+*.stl
+*.3mf
+*.step
+*.stp
